@@ -1,118 +1,113 @@
 # WorkQueue
 
-A Distributed Background Task Processing System written in Go, using Redis for job queuing.
+A small background-task processing system in Python. Producer accepts tasks
+over HTTP, worker pulls them from Redis and runs them. Three worker threads,
+retries, JSON tasks, and a relative-path log file.
 
-**High level overview**
-    ![overview](WorkQueue.png)
+## Architecture
 
+```
+                  POST /enqueue
+   HTTP client  ───────────────►  producer.py  ──RPUSH──►  Redis ("task_queue")
+                                                                │
+                                                                │ BLPOP
+                                                                ▼
+                                                         worker.py
+                                                       (3 threads ─►  dispatch on `type`)
+                                                                │
+                                                                ▼
+                                                           logs.txt
 
-## What's the need for this?
+   GET /metrics  ─────────────►  worker.py
+```
 
-This system is designed to handle the processing and execution of background tasks concurrently to improve user experience.
+## Setup
 
-**Example:** When a user signs in to your website and clicks the login button, you might want to send them a welcome email. If that email task is part of the API call, the user would have to wait until the email is sent. Instead, you can add the "send_email" task to WorkQueue and let it handle the execution in the background.
+```bash
+pip install -r requirements.txt
+cp .env.example .env       # adjust REDIS_URL / ports if needed
+```
 
-**Note:** This is built to be modular — any type of job can be added to it, not just sending emails. You just need to add the logic for that job as described below.
+You need a Redis instance reachable at the `REDIS_URL` you put in `.env`.
 
-## Services
+In two terminals:
 
-This repo provides two independent services:
+```bash
+python producer.py         # listens on $PORT_PRODUCER (default 8080)
+python worker.py           # listens on $PORT_WORKER  (default 8081), starts 3 worker threads
+```
 
-### 1. Producer
+## Producer — `POST /enqueue`
 
-Provides a `/enqueue` route to add your jobs/tasks.
+```bash
+curl -X POST http://localhost:8080/enqueue \
+     -H "Content-Type: application/json" \
+     -d '{"type": "send_email",
+          "retries": 3,
+          "payload": {"to": "alice@example.com", "subject": "Welcome"}}'
+```
 
-#### How to add a job?
+Fields:
 
-- Send an HTTP POST request to the exposed `/enqueue` route on this URL: [workqueue-producer](https://workqueue-producer.onrender.com/enqueue)
-- It accepts a task in this format (JSON):
+- **type** — required. Selects the handler in the worker.
+- **retries** — number of *retries after* the initial attempt. `retries: 2`
+  means up to 3 attempts in total.
+- **payload** — arbitrary key/value object passed to the handler.
 
-**Example: An inbuilt task the system supports is sending an email. Its JSON request would look like this:**
+Validation:
+
+- `type` must be present and non-empty.
+- For `type: "send_email"`, the payload must contain both `to` and `subject`.
+
+Returns `200` on success, `400` on validation failure, `500` if Redis is
+unreachable.
+
+## Worker — `GET /metrics`
 
 ```json
 {
-    "type": "send_email",
-    "Retries": 3,
-    "payload": {
-        "to": "worldisweird2020@gmail.com",
-        "subject": "testing producer"
-    }
+  "total_jobs_in_queue": 0,
+  "jobs_done": 12,
+  "jobs_failed": 3
 }
 ```
 
-- **type** - REQUIRED. Tells the producer the type of job being added to the queue.
-- **Retries** - Number of times the system should try to enqueue the job if it fails.
-- **Payload** - Contains details about the task in key-value pairs (Note: you can add any type/number of key-value pairs inside the payload, as the backend is built to flexibly accept all types).
+Three daemon threads sit on `BLPOP task_queue`, parse the JSON, and dispatch
+by `type`. If the handler raises, the task is requeued with `retries`
+decremented; once `retries` hits zero it's dropped. Counters are mutated
+under a lock so the metrics are accurate under concurrency.
 
-This is the Go struct type it accepts:
+## Built-in task types
 
-```go
-type Task struct {
-    Type    string                 `json:"type"`
-    Payload map[string]interface{} `json:"payload"`
-    Retries int                    `json:"retries"`
-}
+| `type`         | What the handler does                                      |
+| -------------- | ---------------------------------------------------------- |
+| `send_email`   | sleeps 2s, then prints `payload.to` and `payload.subject`  |
+| `resize_image` | prints `payload.new_x` and `payload.new_y`                 |
+| `generate_pdf` | prints `Generating pdf...`                                 |
+
+### Adding a new task type
+
+In `worker.py`, add a branch to `process_task`:
+
+```python
+elif task_type == "your_task":
+    # do the work here; raise any Exception to trigger the retry path
+    ...
 ```
 
-The response will look like this:
+That's the only change required — the producer accepts any `type` (validation
+beyond `type` presence only applies to `send_email`).
 
-![Producer response](image-1.png)
+## Logging
 
-### 2. Worker
+Every processed task — success or failure — is appended to `logs.txt` in the
+worker's working directory.
 
-- Takes the jobs from the queue in a reliable manner and executes them
-- Provides a `/metrics` endpoint to view statistics
-
-#### How to view the status of your job?
-
-Send an HTTP GET request to [worker-url](https://workqueue-worker.onrender.com/metrics)
-
-This will give a response like this:
-
-![Worker metrics](image.png)
-
-- **total_jobs_in_queue** - Number of jobs inside the Redis queue at that moment
-- **jobs_done** - Total number of jobs executed so far
-- **jobs_failed** - Number of jobs that failed to execute, if any
-
-## How are jobs executed?
-
-Inside the `internal/worker/worker.go`, you will find this function. The switch case makes it modular enough so you can add your job type just by adding another case.
-
-**To add a new type of task:** Just add its function inside a new switch case, and that's it!
-
-```go
-func Process_Task(task_to_execute task.Task) error {
-    if task_to_execute.Payload == nil {
-        return fmt.Errorf("payload is empty")
-    }
-
-    // Add your task type here, and perform the task under your switch case
-    switch task_to_execute.Type {
-    case "send_email":
-        time.Sleep(2 * time.Second)
-        fmt.Println("Sending email to ", task_to_execute.Payload["to"], " with subject ", task_to_execute.Payload["subject"])
-        return nil
-    case "resize_image":
-        fmt.Println("Resizing image to x coordinate: ", task_to_execute.Payload["new_x"], " y coordinate: ", task_to_execute.Payload["new_y"])
-        return nil
-    case "generate_pdf":
-        fmt.Println("Generating pdf...")
-        return nil
-    case "":
-        return fmt.Errorf("task type is empty")
-    default:
-        return fmt.Errorf("unsupported task")
-    }
-}
+```
+SUCCESS: Task type: <type> Task payload: {...} Retries left: <n>
+FAILURE: Task type: <type> Task payload: {...} Retries left: <n> Error message: <err>
 ```
 
-## Additional features
-
-- **Concurrency** is provided to enable fast execution using goroutines and the sync package.
-
-- **Logging** of each event is provided and stored inside the logs.txt file. This helps to trace back the success or failure of a job.
-
-Example:
-![Logging example](image-2.png)
-
+See [sample-logs.txt](sample-logs.txt) for real output captured from a run
+that mixed successful tasks with two failing ones (an unsupported `type`
+with `retries: 2`, and an empty `type` with `retries: 1`).
